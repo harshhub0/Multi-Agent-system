@@ -1,0 +1,103 @@
+"""Specialist agents coordinated by a small LangGraph router."""
+import os
+from uuid import uuid4
+from typing import Annotated, TypedDict
+from typing import Callable, Literal
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+from langgraph.types import Command, RetryPolicy, interrupt
+
+from .tools import run_python, sql_query, web_search
+
+TOOLS = [sql_query, web_search, run_python]
+SYSTEM = "You are a careful assistant. Use the provided tools when useful. Never invent tool results. Explain failures plainly and give a concise answer."
+
+class State(TypedDict):
+    messages: Annotated[list, add_messages]
+    route: str
+    approved: bool
+
+def build_graph(checkpointer=None):
+    model = ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=0)
+
+    def router(state: State) -> dict:
+        prompt = [SystemMessage(content="Classify the user's latest request as sql, web, code, or general. Reply with only one label.")] + state["messages"][-4:]
+        label = str(model.invoke(prompt).content).strip().lower()
+        return {"route": next((x for x in ("sql", "web", "code") if x in label), "general")}
+
+    def agent_for(label: str):
+        tool_map = {"sql": [sql_query], "web": [web_search], "code": [run_python], "general": TOOLS}
+        bound = model.bind_tools(tool_map[label])
+        def call(state: State):
+            msgs = [SystemMessage(content=SYSTEM + f" You are the {label} specialist.")] + state["messages"]
+            return {"messages": [bound.invoke(msgs)]}
+        return call
+
+    def route(state: State) -> Literal["sql", "web", "code", "general"]:
+        return state["route"]
+
+    def after_agent(state: State) -> Literal["approval", "tools", "finish"]:
+        calls = state["messages"][-1].tool_calls
+        if not calls:
+            return "finish"
+        return "approval" if any(call["name"] == "run_python" for call in calls) else "tools"
+
+    def request_approval(state: State) -> dict:
+        calls = state["messages"][-1].tool_calls
+        decision = interrupt({
+            "kind": "tool_approval",
+            "message": "Restricted Python execution requires approval.",
+            "tool_calls": [{"name": call["name"], "args": call["args"]} for call in calls if call["name"] == "run_python"],
+        })
+        return {"approved": isinstance(decision, dict) and decision.get("approved") is True}
+
+    def approval_route(state: State) -> Literal["tools", "denied"]:
+        return "tools" if state.get("approved", False) else "denied"
+
+    def deny_tool(state: State) -> dict:
+        return {"messages": [AIMessage(content="I did not run the Python code because approval was denied.")]}
+
+    graph = StateGraph(State)
+    graph.add_node("router", router, retry_policy=RetryPolicy(max_attempts=3, initial_interval=0.25, backoff_factor=2.0, max_interval=2.0))
+    for name in ("sql", "web", "code", "general"):
+        graph.add_node(name, agent_for(name), retry_policy=RetryPolicy(max_attempts=3, initial_interval=0.25, backoff_factor=2.0, max_interval=2.0))
+    # Retry transient node failures with bounded exponential backoff. ToolNode also
+    # converts expected tool exceptions into messages so the agent can recover.
+    graph.add_node("tools", ToolNode(TOOLS, handle_tool_errors=True), retry_policy=RetryPolicy(max_attempts=3, initial_interval=0.25, backoff_factor=2.0, max_interval=2.0))
+    graph.add_node("approval", request_approval)
+    graph.add_node("denied", deny_tool)
+    graph.add_edge(START, "router")
+    graph.add_conditional_edges("router", route, {n:n for n in ("sql", "web", "code", "general")})
+    for name in ("sql", "web", "code", "general"):
+        graph.add_conditional_edges(name, after_agent, {"approval":"approval", "tools":"tools", "finish":END})
+    graph.add_conditional_edges("approval", approval_route, {"tools":"tools", "denied":"denied"})
+    graph.add_edge("denied", END)
+    # Tool results return to the specialist; the recursion limit bounds repeated calls.
+    def return_to_specialist(state: State):
+        calls = state["messages"][-2].tool_calls if len(state["messages"]) > 1 else []
+        name = calls[0]["name"] if calls else ""
+        return {"sql_query":"sql", "web_search":"web", "run_python":"code"}.get(name, "general")
+    graph.add_conditional_edges("tools", return_to_specialist, {n:n for n in ("sql", "web", "code", "general")})
+    return graph.compile(checkpointer=checkpointer or MemorySaver())
+
+def ask(question: str, approval_handler: Callable[[dict], bool] | None = None) -> str:
+    """Run a request, pausing at risky calls until an approval callback confirms them."""
+    graph = build_graph()
+    config = {"recursion_limit": 12, "configurable": {"thread_id": str(uuid4())}}
+    result = graph.invoke({"messages": [HumanMessage(content=question)]}, config=config)
+    while result.get("__interrupt__"):
+        request = result["__interrupt__"][0].value
+        if approval_handler is None:
+            print(request["message"])
+            for call in request["tool_calls"]:
+                print(f"Tool: {call['name']} | Arguments: {call['args']}")
+            approved = input("Approve this tool call? [y/N] ").strip().lower() in {"y", "yes"}
+        else:
+            approved = bool(approval_handler(request))
+        result = graph.invoke(Command(resume={"approved": approved}), config=config)
+    return str(result["messages"][-1].content)
