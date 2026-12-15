@@ -1,7 +1,9 @@
 """Small, explicit tools with bounded inputs and failure-safe outputs."""
 import ast
 import json
+import math
 import os
+import operator
 import subprocess
 import sqlite3
 import sys
@@ -116,12 +118,68 @@ def run_python(code: str) -> str:
         return f"Execution error: {e}"
 
 
+_CALCULATOR_BINARY = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow}
+_CALCULATOR_COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
+
+
+def _calculate(node: ast.AST):
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        value = _calculate(node.operand)
+        return value if isinstance(node.op, ast.UAdd) else -value
+    if isinstance(node, ast.BinOp) and type(node.op) in _CALCULATOR_BINARY:
+        left, right = _calculate(node.left), _calculate(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > 100:
+            raise ValueError("Exponent must be between -100 and 100")
+        return _CALCULATOR_BINARY[type(node.op)](left, right)
+    if isinstance(node, ast.Compare):
+        left = _calculate(node.left)
+        for op, comparator in zip(node.ops, node.comparators):
+            right = _calculate(comparator)
+            if type(op) not in _CALCULATOR_COMPARE or not _CALCULATOR_COMPARE[type(op)](left, right):
+                return False
+            left = right
+        return True
+    raise ValueError("Only numeric arithmetic and comparisons are allowed")
+
+
+@tool
+def calculator(expression: str) -> str:
+    """Evaluate a numeric arithmetic or comparison expression without executing Python code."""
+    try:
+        if len(expression) > 512:
+            return "Calculator error: expression is too long (512 character limit)."
+        tree = ast.parse(expression, mode="eval")
+        result = _calculate(tree.body)
+        if type(result) is float and not math.isfinite(result):
+            return "Calculator error: result is not finite."
+        return str(result)
+    except (ValueError, SyntaxError, ZeroDivisionError, OverflowError, TypeError) as exc:
+        return f"Calculator error: {exc}"
+
+
+WEB_SEARCH_TIMEOUT_SECONDS = 10
+
+
+def _ddgs_text(query: str):
+    from ddgs import DDGS
+    return DDGS(timeout=WEB_SEARCH_TIMEOUT_SECONDS).text(query, max_results=3)
+
+
 @tool
 def web_search(query: str) -> str:
-    """Search the web for recent information using DuckDuckGo."""
+    """Search current or external information and return up to three titles, snippets, and URLs."""
     try:
-        from langchain_community.tools import DuckDuckGoSearchRun
-        return DuckDuckGoSearchRun().run(query[:300])[:5000]
+        results = _ddgs_text(query[:300])[:3]
+        if not results:
+            return "Web search returned no results. Try a more specific query."
+        return "\n\n".join(
+            f"{index}. {item.get('title', 'Untitled')}\nSnippet: {item.get('body', '')}\nURL: {item.get('href', '')}"
+            for index, item in enumerate(results, start=1)
+        )
     except Exception as e:
-        return f"Web search unavailable: {type(e).__name__}: {e}"
+        if isinstance(e, (TimeoutError, subprocess.TimeoutExpired)) or type(e).__name__ == "TimeoutException":
+            return f"Web search timed out after {WEB_SEARCH_TIMEOUT_SECONDS} seconds. Try again with a shorter query."
+        return f"Web search failed ({type(e).__name__}): {e}"
 

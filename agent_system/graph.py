@@ -1,5 +1,6 @@
 """Specialist agents coordinated by a small LangGraph router."""
 import os
+import re
 from uuid import uuid4
 from typing import Annotated, TypedDict
 from typing import Callable, Literal
@@ -12,10 +13,41 @@ from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 from langgraph.types import Command, RetryPolicy, interrupt
 
-from .tools import run_python, sql_query, web_search
+from .tools import calculator, run_python, sql_query, web_search
 
-TOOLS = [sql_query, web_search, run_python]
+TOOLS = [sql_query, web_search, calculator, run_python]
 SYSTEM = "You are a careful assistant. Use the provided tools when useful. Never invent tool results. Explain failures plainly and give a concise answer."
+
+
+def routing_hint(question: str) -> str | None:
+    """Route obvious math and external-information requests without model ambiguity."""
+    text = question.lower()
+    if re.search(r"\b(run|execute)\s+(?:this\s+)?(?:python|code)\b", text):
+        return "code"
+    if re.search(r"\b(sql|database|inventory|products?\s+table|stock\s+levels?)\b", text):
+        return "sql"
+    if re.search(r"\b(current|currently|latest|today|recent|exchange rate|currency rate|weather|news|stock price|share price|population of|market price)\b", text):
+        return "web"
+    if re.search(r"\b(?:value of|what is|what's).{0,48}\b(?:constant|avogadro|gravitational|boltzmann|planck|speed of light|pi)\b", text):
+        return "web"
+    if re.search(r"\d\s*(?:\+|-|\*|/|%|==|<=|>=|<|>)|\b(?:what is|what's|how much is)\s+[-+]?\d+(?:\.\d+)?\s*[?.!]*$|\b(?:calculate|compute|evaluate|solve|multiply|multiplied|divided by|times|plus|minus|squared|square of|square root)\b", text):
+        return "calculator"
+    return None
+
+
+def classify_route(question: str, model) -> str:
+    hint = routing_hint(question)
+    if hint:
+        return hint
+    prompt = [SystemMessage(content=(
+        "Choose exactly one route label: sql, web, calculator, code, or general. "
+        "Use calculator for arithmetic and calculations. Use web only when the question needs current or externally sourced facts "
+        "(for example, exchange rates, current facts, or values of physical constants). "
+        "Use sql for local inventory/database questions, code only when the user explicitly asks to run code, and general otherwise. "
+        "Reply with only the label."
+    )), HumanMessage(content=question)]
+    label = str(model.invoke(prompt).content).strip().lower()
+    return next((name for name in ("sql", "web", "calculator", "code") if name in label), "general")
 
 class State(TypedDict):
     messages: Annotated[list, add_messages]
@@ -26,19 +58,18 @@ def build_graph(checkpointer=None):
     model = ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=0)
 
     def router(state: State) -> dict:
-        prompt = [SystemMessage(content="Classify the user's latest request as sql, web, code, or general. Reply with only one label.")] + state["messages"][-4:]
-        label = str(model.invoke(prompt).content).strip().lower()
-        return {"route": next((x for x in ("sql", "web", "code") if x in label), "general")}
+        question = str(state["messages"][-1].content)
+        return {"route": classify_route(question, model)}
 
     def agent_for(label: str):
-        tool_map = {"sql": [sql_query], "web": [web_search], "code": [run_python], "general": TOOLS}
+        tool_map = {"sql": [sql_query], "web": [web_search], "calculator": [calculator], "code": [run_python], "general": TOOLS}
         bound = model.bind_tools(tool_map[label])
         def call(state: State):
             msgs = [SystemMessage(content=SYSTEM + f" You are the {label} specialist.")] + state["messages"]
             return {"messages": [bound.invoke(msgs)]}
         return call
 
-    def route(state: State) -> Literal["sql", "web", "code", "general"]:
+    def route(state: State) -> Literal["sql", "web", "calculator", "code", "general"]:
         return state["route"]
 
     def after_agent(state: State) -> Literal["approval", "tools", "finish"]:
@@ -64,7 +95,7 @@ def build_graph(checkpointer=None):
 
     graph = StateGraph(State)
     graph.add_node("router", router, retry_policy=RetryPolicy(max_attempts=3, initial_interval=0.25, backoff_factor=2.0, max_interval=2.0))
-    for name in ("sql", "web", "code", "general"):
+    for name in ("sql", "web", "calculator", "code", "general"):
         graph.add_node(name, agent_for(name), retry_policy=RetryPolicy(max_attempts=3, initial_interval=0.25, backoff_factor=2.0, max_interval=2.0))
     # Retry transient node failures with bounded exponential backoff. ToolNode also
     # converts expected tool exceptions into messages so the agent can recover.
@@ -72,8 +103,8 @@ def build_graph(checkpointer=None):
     graph.add_node("approval", request_approval)
     graph.add_node("denied", deny_tool)
     graph.add_edge(START, "router")
-    graph.add_conditional_edges("router", route, {n:n for n in ("sql", "web", "code", "general")})
-    for name in ("sql", "web", "code", "general"):
+    graph.add_conditional_edges("router", route, {n:n for n in ("sql", "web", "calculator", "code", "general")})
+    for name in ("sql", "web", "calculator", "code", "general"):
         graph.add_conditional_edges(name, after_agent, {"approval":"approval", "tools":"tools", "finish":END})
     graph.add_conditional_edges("approval", approval_route, {"tools":"tools", "denied":"denied"})
     graph.add_edge("denied", END)
@@ -81,8 +112,8 @@ def build_graph(checkpointer=None):
     def return_to_specialist(state: State):
         calls = state["messages"][-2].tool_calls if len(state["messages"]) > 1 else []
         name = calls[0]["name"] if calls else ""
-        return {"sql_query":"sql", "web_search":"web", "run_python":"code"}.get(name, "general")
-    graph.add_conditional_edges("tools", return_to_specialist, {n:n for n in ("sql", "web", "code", "general")})
+        return {"sql_query":"sql", "web_search":"web", "calculator":"calculator", "run_python":"code"}.get(name, "general")
+    graph.add_conditional_edges("tools", return_to_specialist, {n:n for n in ("sql", "web", "calculator", "code", "general")})
     return graph.compile(checkpointer=checkpointer or MemorySaver())
 
 def ask(question: str, approval_handler: Callable[[dict], bool] | None = None) -> str:

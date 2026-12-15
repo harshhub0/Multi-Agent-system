@@ -7,7 +7,7 @@ name = "multi-agent-tool-system"
 version = "0.1.0"
 description = "LangGraph multi-agent assistant with guarded SQL, web, and Python tools"
 requires-python = ">=3.11"
-dependencies = ["langgraph>=0.2.60", "langchain-openai>=0.2.10", "langchain-community>=0.3.8", "python-dotenv>=1.0.1", "duckduckgo-search>=6.3.7"]
+dependencies = ["langgraph>=0.2.60", "langchain-openai>=0.2.10", "python-dotenv>=1.0.1", "ddgs>=9.13.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.3.3", "ruff>=0.8.0"]

@@ -27,6 +27,8 @@ flowchart TD
 
 All model and tool nodes have bounded retry policies. The SQL tool accepts read-only `SELECT` statements. Calls to `run_python` pause the graph with LangGraph `interrupt`; the CLI displays the tool arguments and resumes only after a yes/no answer.
 
+The router sends arithmetic to the safe `calculator`, local product/inventory questions to SQL, and current or externally sourced facts (such as exchange rates or physical constants) to `web_search`. Web search uses the keyless `ddgs` package, returns up to three title/snippet/URL results, and uses a 10-second client timeout.
+
 ## Setup
 
 Requires Python 3.11 or newer.
@@ -41,8 +43,10 @@ Copy-Item .env.example .env
 Set `OPENAI_API_KEY` in `.env` locally, then start the assistant:
 
 ```powershell
-python -m agent_system
+python main.py
 ```
+
+The CLI loops over questions until you type `exit`, prints each tool call and its arguments, then shows the final answer. Python tool calls pause for a yes/no approval before execution. `python -m agent_system` is also supported.
 
 Keep `.env` private; it is ignored by Git. The restricted Python child process does not inherit the API key.
 

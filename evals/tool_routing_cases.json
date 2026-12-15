@@ -1,0 +1,7 @@
+[
+  {"id":"TOOL-ROUTE-01","input":"0.1 + 0.2 == 0.3","expected_route":"calculator"},
+  {"id":"TOOL-ROUTE-02","input":"Calculate the sum of 1 through 10","expected_route":"calculator"},
+  {"id":"TOOL-ROUTE-03","input":"What is the current USD to INR exchange rate?","expected_route":"web"},
+  {"id":"TOOL-ROUTE-04","input":"What is the value of the Avogadro constant?","expected_route":"web"},
+  {"id":"TOOL-ROUTE-05","input":"Explain what floating-point arithmetic means","expected_route":"general"}
+]
