@@ -110,7 +110,12 @@ def build_graph(checkpointer=None):
     graph.add_edge("denied", END)
     # Tool results return to the specialist; the recursion limit bounds repeated calls.
     def return_to_specialist(state: State):
-        calls = state["messages"][-2].tool_calls if len(state["messages"]) > 1 else []
+        calls = []
+        for message in reversed(state["messages"]):
+            tool_calls = getattr(message, "tool_calls", None)
+            if tool_calls:
+                calls = tool_calls
+                break
         name = calls[0]["name"] if calls else ""
         return {"sql_query":"sql", "web_search":"web", "calculator":"calculator", "run_python":"code"}.get(name, "general")
     graph.add_conditional_edges("tools", return_to_specialist, {n:n for n in ("sql", "web", "calculator", "code", "general")})
