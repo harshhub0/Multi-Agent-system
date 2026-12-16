@@ -1,10 +1,13 @@
 """Opt-in integration evals against the configured real model provider."""
 import os
+from uuid import uuid4
 
 import pytest
 from dotenv import load_dotenv
+from langchain_core.messages import HumanMessage
+from langgraph.types import Command
 
-from agent_system.graph import ask
+from agent_system.graph import build_graph
 
 load_dotenv()
 pytestmark = [
@@ -12,9 +15,49 @@ pytestmark = [
     pytest.mark.skipif(not os.getenv("OPENAI_API_KEY"), reason="OPENAI_API_KEY is not configured"),
 ]
 
-def test_live_agent_uses_python_tool_after_approval():
-    answer = ask(
-        "Use the run_python tool to calculate exactly 19 * 23, then report the result.",
-        approval_handler=lambda request: request.get("kind") == "tool_approval",
+def run_live_case(question: str, *, approve_python: bool = False):
+    graph = build_graph()
+    config = {"recursion_limit":12, "configurable":{"thread_id":str(uuid4())}}
+    result = graph.invoke({"messages":[HumanMessage(content=question)]}, config=config)
+    approval_requests = []
+    while result.get("__interrupt__"):
+        request = result["__interrupt__"][0].value
+        approval_requests.append(request)
+        approved = approve_python and request.get("kind") == "tool_approval"
+        result = graph.invoke(Command(resume={"approved":approved}), config=config)
+    calls = [call["name"] for message in result["messages"] for call in getattr(message, "tool_calls", [])]
+    return result, calls, approval_requests
+
+def test_live_model_routes_math_to_calculator():
+    result, calls, _ = run_live_case("Use the calculator tool to compute 38 * 17. Report the result.")
+    assert result["route"] == "calculator"
+    assert "calculator" in calls
+    assert "646" in result["messages"][-1].content
+
+def test_live_model_routes_database_question_to_sql():
+    result, calls, _ = run_live_case("Use sql_query to count products in the demo inventory database.")
+    assert result["route"] == "sql"
+    assert "sql_query" in calls
+    assert "3" in result["messages"][-1].content
+
+def test_live_model_routes_current_fact_to_web_search():
+    result, calls, _ = run_live_case("Use web_search to find the latest stable Python release and give me a source URL.")
+    assert result["route"] == "web"
+    assert "web_search" in calls
+    assert result["messages"][-1].content.strip()
+
+def test_live_model_handles_general_question_without_tools():
+    result, calls, _ = run_live_case("Explain recursion in one short sentence.")
+    assert result["route"] == "general"
+    assert not calls
+    assert result["messages"][-1].content.strip()
+
+def test_live_model_runs_python_only_after_approval():
+    result, calls, approvals = run_live_case(
+        "Use run_python to calculate exactly 19 * 23, then report the result.",
+        approve_python=True,
     )
-    assert "437" in answer
+    assert result["route"] == "code"
+    assert "run_python" in calls
+    assert approvals and approvals[0]["kind"] == "tool_approval"
+    assert "437" in result["messages"][-1].content
