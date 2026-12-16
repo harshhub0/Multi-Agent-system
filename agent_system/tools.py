@@ -30,11 +30,16 @@ def sql_query(query: str) -> str:
     q = query.strip().rstrip(";")
     if not q.lower().startswith("select") or any(x in q for x in (";", "--", "/*")):
         return "Error: only a single read-only SELECT statement is allowed."
+    conn = None
     try:
-        rows = _connection().execute(q).fetchmany(50)
+        conn = _connection()
+        rows = conn.execute(q).fetchmany(50)
         return json.dumps([dict(row) for row in rows], default=str)
     except sqlite3.Error as e:
         return f"SQL error: {e}"
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 CODE_TIMEOUT_SECONDS = 5
@@ -57,6 +62,10 @@ def _validate_code(source: str) -> ast.Module:
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id not in _SAFE_CALLS:
                 raise ValueError("Only approved built-in functions may be called")
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            right = node.right
+            if isinstance(right, ast.Constant) and type(right.value) is int and abs(right.value) > 100:
+                raise ValueError("Exponent must be between -100 and 100")
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
             left, right = node.left, node.right
             if isinstance(left, ast.Constant) and isinstance(left.value, str) and isinstance(right, ast.Constant) and isinstance(right.value, int) and right.value > CODE_OUTPUT_LIMIT:
