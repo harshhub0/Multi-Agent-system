@@ -130,6 +130,18 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8000/auth/token -ContentTyp
 
 Send `Authorization: Bearer <token>` on `/threads`, `/chat`, and `/approve`. Threads are scoped to the JWT subject, and permitted tools are included in the JWT and used to bind the graph's specialist tools. Supported tool permissions are `sql_query`, `web_search`, `calculator`, and `run_python`. Set `ASTAPI_AUTH_ENABLED=false` only for controlled local/test environments.
 
+## Observability
+
+LangSmith tracing is enabled through standard LangChain/LangSmith environment variables:
+
+```dotenv
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=replace-with-langsmith-key
+LANGSMITH_PROJECT=multi-agent-tool-system
+```
+
+SSE chat responses include a `metrics` event with request latency and token usage. Application counters are available from `GET /observability/metrics` to admin users and include average latency, token totals, request count, and tool-failure counts. Tool failures are also emitted through the `agent_system.observability` logger.
+
 ## Docker Python sandbox
 
 Python tool calls use an isolated Docker container by default. The sandbox has no network, a read-only root filesystem, a small writable `/tmp` tmpfs, dropped Linux capabilities, no-new-privileges, a PID limit, and CPU/RAM limits.

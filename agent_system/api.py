@@ -1,7 +1,9 @@
 """REST API for the multi-agent assistant."""
 
 import json
+import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -15,6 +17,15 @@ from langgraph.types import Command
 
 from .graph import build_graph, close_graph, conversation_thread_id
 from .auth import authenticate, create_access_token, current_principal
+from .observability import (
+    configure_langsmith,
+    elapsed_ms,
+    metrics,
+    tool_failures_from_chunk,
+    usage_from_chunk,
+)
+
+logger = logging.getLogger("agent_system.observability")
 
 
 class ThreadRequest(BaseModel):
@@ -44,6 +55,7 @@ class TokenResponse(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     load_dotenv()
+    configure_langsmith()
     app.state.graph = build_graph()
     app.state.threads = {}
     yield
@@ -115,8 +127,16 @@ def _answer_from_chunk(chunk: Any) -> str | None:
 
 def _stream_graph(graph, input_data: Any, config: dict[str, Any]):
     final_answer: str | None = None
+    started = time.perf_counter()
+    usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     try:
         for chunk in graph.stream(input_data, config=config, stream_mode="updates"):
+            chunk_usage = usage_from_chunk(chunk)
+            for key in usage:
+                usage[key] += chunk_usage[key]
+            for tool_name in tool_failures_from_chunk(chunk):
+                metrics.record_tool_failure(tool_name)
+                logger.warning("Tool failure observed", extra={"tool": tool_name})
             interrupt_payload = _interrupt_payload(chunk)
             if interrupt_payload is not None:
                 yield _sse("approval_required", interrupt_payload)
@@ -130,6 +150,9 @@ def _stream_graph(graph, input_data: Any, config: dict[str, Any]):
 
         if final_answer:
             yield _sse("answer", {"content": final_answer})
+        latency_ms = elapsed_ms(started)
+        metrics.record_request(latency_ms, usage)
+        yield _sse("metrics", {"latency_ms": round(latency_ms, 2), "tokens": usage})
         yield _sse("done", {})
     except Exception as exc:
         yield _sse("error", {"type": type(exc).__name__})
@@ -140,6 +163,13 @@ def list_threads(request: Request, principal: dict = Depends(current_principal))
     threads = list(request.app.state.threads.values())
     threads = [thread for thread in threads if thread["user_id"] == principal["sub"] or principal["role"] == "admin"]
     return {"threads": threads}
+
+
+@app.get("/observability/metrics")
+def observability_metrics(principal: dict = Depends(current_principal)):
+    if principal["role"] != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin role required")
+    return metrics.snapshot()
 
 
 @app.post("/threads", status_code=201)
