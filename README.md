@@ -101,6 +101,32 @@ POST /approve
 
 Keep `.env` private; it is ignored by Git. The restricted Python child process does not inherit the API key.
 
+## Docker Python sandbox
+
+Python tool calls use an isolated Docker container by default. The sandbox has no network, a read-only root filesystem, a small writable `/tmp` tmpfs, dropped Linux capabilities, no-new-privileges, a PID limit, and CPU/RAM limits.
+
+Build requirements:
+
+- Docker Desktop or Docker Engine running.
+- Docker CLI available on `PATH`.
+
+The image is built automatically from `Dockerfile.python-sandbox` when `PYTHON_SANDBOX_IMAGE` is not available locally. Configure limits with environment variables:
+
+```dotenv
+PYTHON_SANDBOX_BACKEND=docker
+PYTHON_SANDBOX_IMAGE=agent-system-python-sandbox:local
+PYTHON_SANDBOX_CPUS=0.5
+PYTHON_SANDBOX_MEMORY=128m
+```
+
+To build manually:
+
+```powershell
+docker build -f Dockerfile.python-sandbox -t agent-system-python-sandbox:local .
+```
+
+Docker is intentionally required in production; if Docker is unavailable, Python execution fails closed instead of falling back to host execution. `PYTHON_SANDBOX_BACKEND=local` exists only for controlled offline/test environments and should not be used for an exposed deployment.
+
 ## Evals
 
 Default `pytest` runs offline checks only. The real API integration eval is marked `live` and is excluded by default; run it explicitly with `pytest -m live`. It skips when `OPENAI_API_KEY` is not configured.
