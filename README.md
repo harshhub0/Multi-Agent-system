@@ -64,6 +64,41 @@ Example:
 python -m agent_system --user-id user-123 --conversation-id conversation-abc
 ```
 
+## REST API
+
+Start the SSE API server:
+
+```powershell
+python -m agent_system --api
+# or
+python -m agent_system.api
+```
+
+The API listens on `http://localhost:8000`. Create/list threads with `POST /threads` and `GET /threads`, send chat requests to `POST /chat`, and resume approval interrupts with `POST /approve`. `/chat` and `/approve` return `text/event-stream` responses.
+
+Example:
+
+```json
+POST /chat
+{
+  "user_id": "user-123",
+  "conversation_id": "conversation-abc",
+  "message": "What is 19 * 23?"
+}
+```
+
+For Python approval:
+
+```json
+POST /approve
+{
+  "user_id": "user-123",
+  "conversation_id": "conversation-abc",
+  "thread_id": "JSON thread id returned by /threads",
+  "approved": true
+}
+```
+
 Keep `.env` private; it is ignored by Git. The restricted Python child process does not inherit the API key.
 
 ## Evals
