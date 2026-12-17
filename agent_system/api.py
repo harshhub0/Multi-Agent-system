@@ -17,7 +17,9 @@ from langgraph.types import Command
 
 from .graph import build_graph, close_graph, conversation_thread_id
 from .auth import authenticate, create_access_token, current_principal
+from .cache import ResponseCache
 from .controls import PerUserRateLimiter, PerUserTokenBudget, env_float, env_int
+from .tasks import execute_chat_job, get_queue
 from .observability import (
     configure_langsmith,
     elapsed_ms,
@@ -65,6 +67,8 @@ async def lifespan(app: FastAPI):
     )
     app.state.token_budget = PerUserTokenBudget(env_int("ASTAPI_USER_TOKEN_BUDGET", 0))
     app.state.request_timeout = env_float("ASTAPI_REQUEST_TIMEOUT_SECONDS", 60)
+    app.state.response_cache = ResponseCache()
+    app.state.job_queue = get_queue()
     yield
     close_graph(app.state.graph)
 
@@ -139,6 +143,8 @@ def _stream_graph(
     user_id: str | None = None,
     token_budget: PerUserTokenBudget | None = None,
     timeout_seconds: float = 60,
+    cache: ResponseCache | None = None,
+    cache_key: str | None = None,
 ):
     final_answer: str | None = None
     started = time.perf_counter()
@@ -167,6 +173,8 @@ def _stream_graph(
 
         if final_answer:
             yield _sse("answer", {"content": final_answer})
+            if cache is not None and cache_key is not None:
+                cache.set(cache_key, final_answer)
         latency_ms = elapsed_ms(started)
         metrics.record_request(latency_ms, usage)
         if user_id is not None and token_budget is not None:
@@ -219,6 +227,15 @@ def chat(payload: ChatRequest, request: Request, principal: dict = Depends(curre
     _enforce_usage_controls(request, principal)
     thread_id = _thread_id(payload)
     _register_thread(request, thread_id, payload.user_id, payload.conversation_id)
+    cache: ResponseCache = request.app.state.response_cache
+    cache_key = cache.key(thread_id, payload.message, principal["tool_permissions"])
+    cached_answer = cache.get(cache_key)
+    if cached_answer is not None:
+        return StreamingResponse(
+            iter([_sse("answer", {"content": cached_answer}), _sse("done", {})]),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache"},
+        )
     config = {
         "recursion_limit": 12,
         "configurable": {
@@ -233,8 +250,59 @@ def chat(payload: ChatRequest, request: Request, principal: dict = Depends(curre
         principal["sub"],
         request.app.state.token_budget,
         request.app.state.request_timeout,
+        cache,
+        cache_key,
     )
     return StreamingResponse(stream, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+class BackgroundChatRequest(ThreadRequest):
+    message: str = Field(min_length=1)
+
+
+@app.post("/jobs/chat", status_code=202)
+def enqueue_chat(payload: BackgroundChatRequest, request: Request, principal: dict = Depends(current_principal)):
+    payload.user_id = principal["sub"]
+    thread_id = _thread_id(payload)
+    _register_thread(request, thread_id, payload.user_id, payload.conversation_id)
+    queue = request.app.state.job_queue
+    if queue is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Background job queue unavailable")
+    job = queue.enqueue(
+        execute_chat_job,
+        {
+            "user_id": payload.user_id,
+            "conversation_id": payload.conversation_id,
+            "message": payload.message,
+            "allowed_tools": principal["tool_permissions"],
+        },
+        job_timeout=max(60, int(request.app.state.request_timeout)),
+        result_ttl=3600,
+        failure_ttl=86400,
+    )
+    return {"job_id": job.id, "status": job.get_status()}
+
+
+@app.get("/jobs/{job_id}")
+def get_chat_job(job_id: str, request: Request, principal: dict = Depends(current_principal)):
+    queue = request.app.state.job_queue
+    if queue is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Background job queue unavailable")
+    try:
+        from rq.job import Job
+
+        job = Job.fetch(job_id, connection=queue.connection)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found") from exc
+    args = job.args or ()
+    owner = args[0].get("user_id") if args and isinstance(args[0], dict) else None
+    if owner != principal["sub"] and principal["role"] != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Job does not belong to authenticated user")
+    return {
+        "job_id": job.id,
+        "status": job.get_status(),
+        "result": job.result if job.is_finished else None,
+    }
 
 
 @app.post("/approve")

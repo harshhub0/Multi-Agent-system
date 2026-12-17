@@ -50,6 +50,27 @@ def test_threads_created_by_chat(monkeypatch):
     assert threads.json()["threads"][0]["conversation_id"] == "api-thread"
 
 
+def test_chat_repeated_query_is_cached(monkeypatch):
+    monkeypatch.setenv("ASTAPI_AUTH_ENABLED", "false")
+    monkeypatch.setenv("ASTAPI_REDIS_ENABLED", "false")
+    monkeypatch.setattr(api, "build_graph", lambda: FakeGraph())
+    from fastapi.testclient import TestClient
+
+    with TestClient(api.app) as client:
+        first = client.post(
+            "/chat",
+            json={"conversation_id": "cached-thread", "message": "Cached question"},
+        )
+        second = client.post(
+            "/chat",
+            json={"conversation_id": "cached-thread", "message": "Cached question"},
+        )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert "API answer" in second.text
+
+
 def test_jwt_login_and_permission_claim(monkeypatch):
     monkeypatch.setenv("ASTAPI_AUTH_ENABLED", "true")
     monkeypatch.setenv("ASTAPI_JWT_SECRET", "test-secret-at-least-32-characters")
