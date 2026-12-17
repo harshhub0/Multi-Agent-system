@@ -130,6 +130,51 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8000/auth/token -ContentTyp
 
 Send `Authorization: Bearer <token>` on `/threads`, `/chat`, and `/approve`. Threads are scoped to the JWT subject, and permitted tools are included in the JWT and used to bind the graph's specialist tools. Supported tool permissions are `sql_query`, `web_search`, `calculator`, and `run_python`. Set `ASTAPI_AUTH_ENABLED=false` only for controlled local/test environments.
 
+## Rate limiting and cost controls
+
+Configure per-user traffic and token budgets with:
+
+```dotenv
+ASTAPI_RATE_LIMIT_REQUESTS=60
+ASTAPI_RATE_LIMIT_WINDOW_SECONDS=60
+ASTAPI_USER_TOKEN_BUDGET=100000
+ASTAPI_REQUEST_TIMEOUT_SECONDS=60
+LLM_REQUEST_TIMEOUT_SECONDS=60
+OPENAI_FALLBACK_MODEL=gpt-4o-mini
+```
+
+`ASTAPI_USER_TOKEN_BUDGET=0` disables the API token budget. When enabled, cumulative reported model tokens are tracked per authenticated subject. Requests over the configured limit receive HTTP 429 (rate limit) or HTTP 402 (token budget). `OPENAI_FALLBACK_MODEL` enables LangChain fallback routing for provider/model failures, and request timeout settings bound API and model-provider waits.
+
+## Redis response caching and background jobs
+
+Set Redis and caching options:
+
+```dotenv
+ASTAPI_REDIS_ENABLED=true
+ASTAPI_REDIS_URL=redis://localhost:6379/0
+ASTAPI_CACHE_TTL_SECONDS=300
+```
+
+Repeated `/chat` requests for the same authenticated user, conversation, message, and tool permissions are cached. Redis is preferred; when Redis is unavailable or disabled, the API uses a process-local fallback cache.
+
+Long-running work can be submitted to the Redis/RQ queue:
+
+```powershell
+POST /jobs/chat
+{
+  "conversation_id": "conversation-abc",
+  "message": "Run my long analysis"
+}
+```
+
+Poll `GET /jobs/{job_id}` for `queued`, `started`, `finished`, or `failed` status and the final result. Start an RQ worker separately (from the repository environment):
+
+```powershell
+rq worker astapi-jobs
+```
+
+The worker needs the same `.env`, Redis URL, model credentials, and application dependencies as the API process.
+
 ## Observability
 
 LangSmith tracing is enabled through standard LangChain/LangSmith environment variables:
@@ -171,6 +216,8 @@ Docker is intentionally required in production; if Docker is unavailable, Python
 ## Evals
 
 Default `pytest` runs offline checks only. The real API integration eval is marked `live` and is excluded by default; run it explicitly with `pytest -m live`. It skips when `OPENAI_API_KEY` is not configured.
+
+Live tests cover routing, task completion, tool correctness, and uncertainty/hallucination behavior where the configured provider and PostgreSQL are available.
 
 Run the 40-case deterministic routing/tool-outcome replay and regenerate `evals/results.md` with:
 

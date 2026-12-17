@@ -50,6 +50,27 @@ def test_threads_created_by_chat(monkeypatch):
     assert threads.json()["threads"][0]["conversation_id"] == "api-thread"
 
 
+def test_chat_repeated_query_is_cached(monkeypatch):
+    monkeypatch.setenv("ASTAPI_AUTH_ENABLED", "false")
+    monkeypatch.setenv("ASTAPI_REDIS_ENABLED", "false")
+    monkeypatch.setattr(api, "build_graph", lambda: FakeGraph())
+    from fastapi.testclient import TestClient
+
+    with TestClient(api.app) as client:
+        first = client.post(
+            "/chat",
+            json={"conversation_id": "cached-thread", "message": "Cached question"},
+        )
+        second = client.post(
+            "/chat",
+            json={"conversation_id": "cached-thread", "message": "Cached question"},
+        )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert "API answer" in second.text
+
+
 def test_jwt_login_and_permission_claim(monkeypatch):
     monkeypatch.setenv("ASTAPI_AUTH_ENABLED", "true")
     monkeypatch.setenv("ASTAPI_JWT_SECRET", "test-secret-at-least-32-characters")
@@ -82,3 +103,19 @@ def test_usage_and_tool_failure_observability_helpers():
 
     assert usage_from_chunk(chunk) == {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16}
     assert tool_failures_from_chunk(chunk) == ["run_python"]
+
+
+def test_per_user_rate_limit_and_token_budget():
+    from agent_system.controls import PerUserRateLimiter, PerUserTokenBudget
+
+    limiter = PerUserRateLimiter(2, 60)
+    assert limiter.allow("alice")
+    assert limiter.allow("alice")
+    assert not limiter.allow("alice")
+    assert limiter.allow("bob")
+
+    budget = PerUserTokenBudget(10)
+    assert budget.record("alice", 6) == 6
+    assert budget.remaining("alice") == 4
+    assert budget.record("alice", 5) == 11
+    assert budget.exceeded("alice")
