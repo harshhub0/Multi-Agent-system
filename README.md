@@ -48,6 +48,22 @@ python main.py
 
 The CLI loops over questions until you type `exit`, prints each tool call and its arguments, then shows the final answer. Python tool calls pause for a yes/no approval before execution. `python -m agent_system` is also supported.
 
+Persistent memory requires PostgreSQL. Set `POSTGRES_URI` (or `DATABASE_URL`) in `.env`, for example:
+
+```dotenv
+POSTGRES_URI=postgresql://user:password@localhost:5432/multi_agent
+ASSISTANT_USER_ID=user-123
+ASSISTANT_CONVERSATION_ID=conversation-abc
+```
+
+The checkpointer creates its tables automatically. The CLI resumes the same conversation after a restart when `--user-id` and `--conversation-id` (or the corresponding environment variables) remain unchanged. Conversations are isolated by a user-and-conversation thread key. The CLI values are process identity configuration, not authentication; protect externally exposed deployments with authenticated user IDs.
+
+Example:
+
+```powershell
+python -m agent_system --user-id user-123 --conversation-id conversation-abc
+```
+
 Keep `.env` private; it is ignored by Git. The restricted Python child process does not inherit the API key.
 
 ## Evals
