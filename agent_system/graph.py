@@ -1,13 +1,15 @@
 """Specialist agents coordinated by a small LangGraph router."""
 import os
 import re
+import json
+import sys
 from uuid import uuid4
 from typing import Annotated, TypedDict
 from typing import Callable, Literal
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
@@ -53,6 +55,19 @@ class State(TypedDict):
     messages: Annotated[list, add_messages]
     route: str
     approved: bool
+
+def conversation_thread_id(user_id: str, conversation_id: str) -> str:
+    """Build a collision-resistant thread identifier scoped to a user."""
+    if not user_id.strip() or not conversation_id.strip():
+        raise ValueError("user_id and conversation_id must not be empty")
+    return json.dumps([user_id, conversation_id], ensure_ascii=False, separators=(",", ":"))
+
+def close_graph(graph) -> None:
+    """Close the PostgreSQL context owned by a graph created by build_graph."""
+    context = getattr(graph, "_postgres_context", None)
+    if context is not None:
+        context.__exit__(None, None, None)
+        setattr(graph, "_postgres_context", None)
 
 def build_graph(checkpointer=None):
     model = ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=0)
@@ -119,21 +134,41 @@ def build_graph(checkpointer=None):
         name = calls[0]["name"] if calls else ""
         return {"sql_query":"sql", "web_search":"web", "calculator":"calculator", "run_python":"code"}.get(name, "general")
     graph.add_conditional_edges("tools", return_to_specialist, {n:n for n in ("sql", "web", "calculator", "code", "general")})
-    return graph.compile(checkpointer=checkpointer or MemorySaver())
+    postgres_context = None
+    if checkpointer is None:
+        database_url = os.getenv("POSTGRES_URI") or os.getenv("DATABASE_URL")
+        if not database_url:
+            raise RuntimeError("POSTGRES_URI or DATABASE_URL must be set to use persistent memory")
+        postgres_context = PostgresSaver.from_conn_string(database_url)
+        checkpointer = postgres_context.__enter__()
+        try:
+            checkpointer.setup()
+        except Exception:
+            postgres_context.__exit__(*sys.exc_info())
+            raise
 
-def ask(question: str, approval_handler: Callable[[dict], bool] | None = None) -> str:
+    compiled = graph.compile(checkpointer=checkpointer)
+    if postgres_context is not None:
+        setattr(compiled, "_postgres_context", postgres_context)
+    return compiled
+
+def ask(question: str, approval_handler: Callable[[dict], bool] | None = None, user_id: str = "default-user", conversation_id: str | None = None) -> str:
     """Run a request, pausing at risky calls until an approval callback confirms them."""
     graph = build_graph()
-    config = {"recursion_limit": 12, "configurable": {"thread_id": str(uuid4())}}
-    result = graph.invoke({"messages": [HumanMessage(content=question)]}, config=config)
-    while result.get("__interrupt__"):
-        request = result["__interrupt__"][0].value
-        if approval_handler is None:
-            print(request["message"])
-            for call in request["tool_calls"]:
-                print(f"Tool: {call['name']} | Arguments: {call['args']}")
-            approved = input("Approve this tool call? [y/N] ").strip().lower() in {"y", "yes"}
-        else:
-            approved = bool(approval_handler(request))
-        result = graph.invoke(Command(resume={"approved": approved}), config=config)
-    return str(result["messages"][-1].content)
+    try:
+        thread_id = conversation_thread_id(user_id, conversation_id or str(uuid4()))
+        config = {"recursion_limit": 12, "configurable": {"thread_id": thread_id}}
+        result = graph.invoke({"messages": [HumanMessage(content=question)]}, config=config)
+        while result.get("__interrupt__"):
+            request = result["__interrupt__"][0].value
+            if approval_handler is None:
+                print(request["message"])
+                for call in request["tool_calls"]:
+                    print(f"Tool: {call['name']} | Arguments: {call['args']}")
+                approved = input("Approve this tool call? [y/N] ").strip().lower() in {"y", "yes"}
+            else:
+                approved = bool(approval_handler(request))
+            result = graph.invoke(Command(resume={"approved": approved}), config=config)
+        return str(result["messages"][-1].content)
+    finally:
+        close_graph(graph)

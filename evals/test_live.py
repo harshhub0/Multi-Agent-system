@@ -7,26 +7,30 @@ from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 
-from agent_system.graph import build_graph
+from agent_system.graph import build_graph, close_graph
 
 load_dotenv()
 pytestmark = [
     pytest.mark.live,
     pytest.mark.skipif(not os.getenv("OPENAI_API_KEY"), reason="OPENAI_API_KEY is not configured"),
+    pytest.mark.skipif(not (os.getenv("POSTGRES_URI") or os.getenv("DATABASE_URL")), reason="POSTGRES_URI or DATABASE_URL is not configured"),
 ]
 
 def run_live_case(question: str, *, approve_python: bool = False):
     graph = build_graph()
-    config = {"recursion_limit":12, "configurable":{"thread_id":str(uuid4())}}
-    result = graph.invoke({"messages":[HumanMessage(content=question)]}, config=config)
-    approval_requests = []
-    while result.get("__interrupt__"):
-        request = result["__interrupt__"][0].value
-        approval_requests.append(request)
-        approved = approve_python and request.get("kind") == "tool_approval"
-        result = graph.invoke(Command(resume={"approved":approved}), config=config)
-    calls = [call["name"] for message in result["messages"] for call in getattr(message, "tool_calls", [])]
-    return result, calls, approval_requests
+    try:
+        config = {"recursion_limit":12, "configurable":{"thread_id":str(uuid4())}}
+        result = graph.invoke({"messages":[HumanMessage(content=question)]}, config=config)
+        approval_requests = []
+        while result.get("__interrupt__"):
+            request = result["__interrupt__"][0].value
+            approval_requests.append(request)
+            approved = approve_python and request.get("kind") == "tool_approval"
+            result = graph.invoke(Command(resume={"approved":approved}), config=config)
+        calls = [call["name"] for message in result["messages"] for call in getattr(message, "tool_calls", [])]
+        return result, calls, approval_requests
+    finally:
+        close_graph(graph)
 
 def test_live_model_routes_math_to_calculator():
     result, calls, _ = run_live_case("Use the calculator tool to compute 38 * 17. Report the result.")

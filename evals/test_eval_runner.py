@@ -1,4 +1,4 @@
-"""Checks dataset completeness and the metrics rendered by the offline runner."""
+
 import json
 from pathlib import Path
 
