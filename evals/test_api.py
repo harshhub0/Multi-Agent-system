@@ -68,3 +68,17 @@ def test_jwt_login_and_permission_claim(monkeypatch):
         assert unauthorized.status_code == 401
         authorized = client.get("/threads", headers={"Authorization": f"Bearer {token}"})
         assert authorized.status_code == 200
+
+
+def test_usage_and_tool_failure_observability_helpers():
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    from agent_system.observability import tool_failures_from_chunk, usage_from_chunk
+
+    message = AIMessage(content="answer")
+    message.usage_metadata = {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16}
+    failed = ToolMessage(content="Execution failed", name="run_python", tool_call_id="call-1", status="error")
+    chunk = {"node": {"messages": [message, failed]}}
+
+    assert usage_from_chunk(chunk) == {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16}
+    assert tool_failures_from_chunk(chunk) == ["run_python"]
