@@ -82,3 +82,19 @@ def test_usage_and_tool_failure_observability_helpers():
 
     assert usage_from_chunk(chunk) == {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16}
     assert tool_failures_from_chunk(chunk) == ["run_python"]
+
+
+def test_per_user_rate_limit_and_token_budget():
+    from agent_system.controls import PerUserRateLimiter, PerUserTokenBudget
+
+    limiter = PerUserRateLimiter(2, 60)
+    assert limiter.allow("alice")
+    assert limiter.allow("alice")
+    assert not limiter.allow("alice")
+    assert limiter.allow("bob")
+
+    budget = PerUserTokenBudget(10)
+    assert budget.record("alice", 6) == 6
+    assert budget.remaining("alice") == 4
+    assert budget.record("alice", 5) == 11
+    assert budget.exceeded("alice")

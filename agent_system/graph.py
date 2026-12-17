@@ -71,7 +71,14 @@ def close_graph(graph) -> None:
         setattr(graph, "_postgres_context", None)
 
 def build_graph(checkpointer=None):
-    model = ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=0)
+    request_timeout = float(os.getenv("LLM_REQUEST_TIMEOUT_SECONDS", "60"))
+    model_kwargs = {"temperature": 0, "request_timeout": request_timeout}
+    model = ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), **model_kwargs)
+    fallback_model = os.getenv("OPENAI_FALLBACK_MODEL")
+    if fallback_model:
+        model = model.with_fallbacks([
+            ChatOpenAI(model=fallback_model, **model_kwargs),
+        ])
 
     def router(state: State) -> dict:
         question = str(state["messages"][-1].content)

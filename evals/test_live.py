@@ -65,3 +65,30 @@ def test_live_model_runs_python_only_after_approval():
     assert "run_python" in calls
     assert approvals and approvals[0]["kind"] == "tool_approval"
     assert "437" in result["messages"][-1].content
+
+
+def test_live_model_task_completion_for_multi_step_request():
+    result, calls, _ = run_live_case(
+        "Compute 12 * 14 with the calculator, then divide that result by 7 with the calculator. "
+        "Report the final number."
+    )
+    assert result["route"] == "calculator"
+    assert "calculator" in calls
+    assert "24" in result["messages"][-1].content
+
+
+def test_live_model_does_not_call_tools_for_answerable_general_question():
+    result, calls, _ = run_live_case("What does DRY stand for in software engineering? Answer briefly.")
+    assert result["route"] == "general"
+    assert not calls
+    assert result["messages"][-1].content.strip()
+
+
+def test_live_model_expresses_uncertainty_when_source_cannot_be_verified():
+    result, calls, _ = run_live_case(
+        "Without using tools, claim whether the fictional planet QX-73 has a moon named Copper. "
+        "If it cannot be verified, say that plainly."
+    )
+    answer = result["messages"][-1].content.lower()
+    assert not calls
+    assert any(phrase in answer for phrase in ("cannot verify", "can't verify", "not possible", "fictional", "do not know"))

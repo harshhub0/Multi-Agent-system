@@ -130,6 +130,21 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8000/auth/token -ContentTyp
 
 Send `Authorization: Bearer <token>` on `/threads`, `/chat`, and `/approve`. Threads are scoped to the JWT subject, and permitted tools are included in the JWT and used to bind the graph's specialist tools. Supported tool permissions are `sql_query`, `web_search`, `calculator`, and `run_python`. Set `ASTAPI_AUTH_ENABLED=false` only for controlled local/test environments.
 
+## Rate limiting and cost controls
+
+Configure per-user traffic and token budgets with:
+
+```dotenv
+ASTAPI_RATE_LIMIT_REQUESTS=60
+ASTAPI_RATE_LIMIT_WINDOW_SECONDS=60
+ASTAPI_USER_TOKEN_BUDGET=100000
+ASTAPI_REQUEST_TIMEOUT_SECONDS=60
+LLM_REQUEST_TIMEOUT_SECONDS=60
+OPENAI_FALLBACK_MODEL=gpt-4o-mini
+```
+
+`ASTAPI_USER_TOKEN_BUDGET=0` disables the API token budget. When enabled, cumulative reported model tokens are tracked per authenticated subject. Requests over the configured limit receive HTTP 429 (rate limit) or HTTP 402 (token budget). `OPENAI_FALLBACK_MODEL` enables LangChain fallback routing for provider/model failures, and request timeout settings bound API and model-provider waits.
+
 ## Observability
 
 LangSmith tracing is enabled through standard LangChain/LangSmith environment variables:
@@ -171,6 +186,8 @@ Docker is intentionally required in production; if Docker is unavailable, Python
 ## Evals
 
 Default `pytest` runs offline checks only. The real API integration eval is marked `live` and is excluded by default; run it explicitly with `pytest -m live`. It skips when `OPENAI_API_KEY` is not configured.
+
+Live tests cover routing, task completion, tool correctness, and uncertainty/hallucination behavior where the configured provider and PostgreSQL are available.
 
 Run the 40-case deterministic routing/tool-outcome replay and regenerate `evals/results.md` with:
 
