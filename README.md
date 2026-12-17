@@ -27,6 +27,16 @@ flowchart TD
 
 All model and tool nodes have bounded retry policies. The SQL tool accepts read-only `SELECT` statements. Calls to `run_python` pause the graph with LangGraph `interrupt`; the CLI displays the tool arguments and resumes only after a yes/no answer.
 
+## Multi-agent collaboration
+
+General requests use a bounded collaboration pipeline:
+
+```text
+Planner -> Research -> Analyst -> Reviewer -> Final synthesizer
+```
+
+SQL, web, calculator, and code requests continue to use their specialist routes. The research agent may use `web_search` when that permission is present; research tool results return to the research agent before analysis. Planner, analyst, reviewer, and synthesizer messages are retained in the conversation and the synthesizer produces the final user-facing response.
+
 The router sends arithmetic to the safe `calculator`, local product/inventory questions to SQL, and current or externally sourced facts (such as exchange rates or physical constants) to `web_search`. Web search uses the keyless `ddgs` package, returns up to three title/snippet/URL results, and uses a 10-second client timeout.
 
 ## Setup

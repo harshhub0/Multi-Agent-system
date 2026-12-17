@@ -45,3 +45,33 @@ def test_conversation_thread_ids_isolate_users_and_conversations():
     }
 
     assert len(ids) == 3
+
+
+def test_general_request_runs_collaboration_pipeline(monkeypatch):
+    class CollaborationModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            text = " ".join(str(getattr(message, "content", "")) for message in messages).lower()
+            if "choose exactly one route label" in text:
+                return AIMessage(content="general")
+            if "you are the planner" in text:
+                return AIMessage(content="Plan: inspect, compare, and conclude.")
+            if "you are the research agent" in text:
+                return AIMessage(content="Research: no external evidence required.")
+            if "you are the analyst" in text:
+                return AIMessage(content="Analysis: the evidence supports a cautious conclusion.")
+            if "you are the reviewer" in text:
+                return AIMessage(content="Review: conclusions are supported and caveats are clear.")
+            return AIMessage(content="Final synthesized answer.")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-eval-placeholder")
+    monkeypatch.setattr(graph_module, "ChatOpenAI", lambda **kwargs: CollaborationModel())
+    graph = graph_module.build_graph(checkpointer=MemorySaver())
+    result = graph.invoke(
+        {"messages": [{"role": "user", "content": "Compare two approaches and recommend one."}]},
+        {"configurable": {"thread_id": "collaboration-general"}},
+    )
+
+    assert result["messages"][-1].content == "Final synthesized answer."

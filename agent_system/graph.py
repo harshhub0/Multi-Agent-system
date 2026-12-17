@@ -90,6 +90,51 @@ def build_graph(checkpointer=None):
     def route(state: State) -> Literal["sql", "web", "calculator", "code", "general"]:
         return state["route"]
 
+    def collaboration_agent(role: str, instructions: str):
+        def call(state: State) -> dict:
+            prompt = [
+                SystemMessage(content=f"You are the {role}. {instructions}"),
+                *state["messages"],
+            ]
+            return {"messages": [model.invoke(prompt)]}
+        return call
+
+    def research(state: State, config: RunnableConfig) -> dict:
+        allowed = set(config.get("configurable", {}).get("allowed_tools", [tool.name for tool in TOOLS]))
+        bound = model.bind_tools([web_search] if "web_search" in allowed else [])
+        prompt = [
+            SystemMessage(content=(
+                "You are the research agent. Gather evidence relevant to the request. "
+                "Use web_search when permitted and current or external facts are needed; otherwise answer with no tool call."
+            )),
+            *state["messages"],
+        ]
+        return {"messages": [bound.invoke(prompt)]}
+
+    def after_research(state: State) -> Literal["research_tools", "analyst"]:
+        return "research_tools" if getattr(state["messages"][-1], "tool_calls", None) else "analyst"
+
+    def review(state: State) -> dict:
+        prompt = [
+            SystemMessage(content=(
+                "You are the reviewer agent. Verify the analyst's conclusions against the available evidence. "
+                "Identify unsupported claims, contradictions, and important omissions. Be concise."
+            )),
+            *state["messages"],
+        ]
+        return {"messages": [model.invoke(prompt)]}
+
+    def synthesize(state: State) -> dict:
+        prompt = [
+            SystemMessage(content=(
+                "You are the final response synthesizer. Produce one clear final answer for the user "
+                "using the planner, research, analyst, and reviewer contributions. Do not mention internal "
+                "agent names unless useful. Preserve uncertainty and distinguish evidence from inference."
+            )),
+            *state["messages"],
+        ]
+        return {"messages": [model.invoke(prompt)]}
+
     def after_agent(state: State, config: RunnableConfig) -> Literal["approval", "tools", "denied", "finish"]:
         calls = state["messages"][-1].tool_calls
         if not calls:
@@ -124,12 +169,37 @@ def build_graph(checkpointer=None):
     # Retry transient node failures with bounded exponential backoff. ToolNode also
     # converts expected tool exceptions into messages so the agent can recover.
     graph.add_node("tools", ToolNode(TOOLS, handle_tool_errors=True), retry_policy=RetryPolicy(max_attempts=3, initial_interval=0.25, backoff_factor=2.0, max_interval=2.0))
+    graph.add_node("research_tools", ToolNode([web_search], handle_tool_errors=True), retry_policy=RetryPolicy(max_attempts=3, initial_interval=0.25, backoff_factor=2.0, max_interval=2.0))
     graph.add_node("approval", request_approval)
     graph.add_node("denied", deny_tool)
+    graph.add_node("planner", collaboration_agent(
+        "planner",
+        "Break the request into concrete sub-tasks, assumptions, and an ordered investigation plan.",
+    ))
+    graph.add_node("research", research)
+    graph.add_node("analyst", collaboration_agent(
+        "analyst",
+        "Analyze the plan and research results, compare alternatives, and state conclusions and uncertainties.",
+    ))
+    graph.add_node("reviewer", review)
+    graph.add_node("synthesizer", synthesize)
     graph.add_edge(START, "router")
-    graph.add_conditional_edges("router", route, {n:n for n in ("sql", "web", "calculator", "code", "general")})
+    graph.add_conditional_edges("router", route, {
+        "sql": "sql",
+        "web": "web",
+        "calculator": "calculator",
+        "code": "code",
+        "general": "planner",
+    })
     for name in ("sql", "web", "calculator", "code", "general"):
-        graph.add_conditional_edges(name, after_agent, {"approval":"approval", "tools":"tools", "denied":"denied", "finish":END})
+        if name != "general":
+            graph.add_conditional_edges(name, after_agent, {"approval":"approval", "tools":"tools", "denied":"denied", "finish":END})
+    graph.add_edge("planner", "research")
+    graph.add_conditional_edges("research", after_research, {"research_tools":"research_tools", "analyst":"analyst"})
+    graph.add_edge("research_tools", "research")
+    graph.add_edge("analyst", "reviewer")
+    graph.add_edge("reviewer", "synthesizer")
+    graph.add_edge("synthesizer", END)
     graph.add_conditional_edges("approval", approval_route, {"tools":"tools", "denied":"denied"})
     graph.add_edge("denied", END)
     # Tool results return to the specialist; the recursion limit bounds repeated calls.
