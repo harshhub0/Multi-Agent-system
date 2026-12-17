@@ -8,6 +8,7 @@ from typing import Annotated, TypedDict
 from typing import Callable, Literal
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
@@ -77,9 +78,11 @@ def build_graph(checkpointer=None):
         return {"route": classify_route(question, model)}
 
     def agent_for(label: str):
-        tool_map = {"sql": [sql_query], "web": [web_search], "calculator": [calculator], "code": [run_python], "general": TOOLS}
-        bound = model.bind_tools(tool_map[label])
-        def call(state: State):
+        available_tools = {"sql": [sql_query], "web": [web_search], "calculator": [calculator], "code": [run_python], "general": TOOLS}
+        def call(state: State, config: RunnableConfig):
+            allowed = set(config.get("configurable", {}).get("allowed_tools", [tool.name for tool in TOOLS]))
+            permitted = [tool for tool in available_tools[label] if tool.name in allowed]
+            bound = model.bind_tools(permitted)
             msgs = [SystemMessage(content=SYSTEM + f" You are the {label} specialist.")] + state["messages"]
             return {"messages": [bound.invoke(msgs)]}
         return call
@@ -87,10 +90,13 @@ def build_graph(checkpointer=None):
     def route(state: State) -> Literal["sql", "web", "calculator", "code", "general"]:
         return state["route"]
 
-    def after_agent(state: State) -> Literal["approval", "tools", "finish"]:
+    def after_agent(state: State, config: RunnableConfig) -> Literal["approval", "tools", "denied", "finish"]:
         calls = state["messages"][-1].tool_calls
         if not calls:
             return "finish"
+        allowed = set(config.get("configurable", {}).get("allowed_tools", [tool.name for tool in TOOLS]))
+        if any(call["name"] not in allowed for call in calls):
+            return "denied"
         return "approval" if any(call["name"] == "run_python" for call in calls) else "tools"
 
     def request_approval(state: State) -> dict:
@@ -106,7 +112,10 @@ def build_graph(checkpointer=None):
         return "tools" if state.get("approved", False) else "denied"
 
     def deny_tool(state: State) -> dict:
-        return {"messages": [AIMessage(content="I did not run the Python code because approval was denied.")]}
+        calls = state["messages"][-1].tool_calls
+        if any(call["name"] == "run_python" for call in calls):
+            return {"messages": [AIMessage(content="I did not run the Python code because tool permission was missing or approval was denied.")]}
+        return {"messages": [AIMessage(content="The requested tool is not permitted for this user.")]}
 
     graph = StateGraph(State)
     graph.add_node("router", router, retry_policy=RetryPolicy(max_attempts=3, initial_interval=0.25, backoff_factor=2.0, max_interval=2.0))
@@ -120,7 +129,7 @@ def build_graph(checkpointer=None):
     graph.add_edge(START, "router")
     graph.add_conditional_edges("router", route, {n:n for n in ("sql", "web", "calculator", "code", "general")})
     for name in ("sql", "web", "calculator", "code", "general"):
-        graph.add_conditional_edges(name, after_agent, {"approval":"approval", "tools":"tools", "finish":END})
+        graph.add_conditional_edges(name, after_agent, {"approval":"approval", "tools":"tools", "denied":"denied", "finish":END})
     graph.add_conditional_edges("approval", approval_route, {"tools":"tools", "denied":"denied"})
     graph.add_edge("denied", END)
     # Tool results return to the specialist; the recursion limit bounds repeated calls.

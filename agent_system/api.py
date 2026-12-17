@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from langgraph.types import Command
 
 from .graph import build_graph, close_graph, conversation_thread_id
+from .auth import authenticate, create_access_token, current_principal
 
 
 class ThreadRequest(BaseModel):
@@ -28,6 +29,16 @@ class ChatRequest(ThreadRequest):
 class ApproveRequest(ThreadRequest):
     approved: bool
     thread_id: str | None = None
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1)
+    password: str = Field(min_length=1)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
 
 
 @asynccontextmanager
@@ -125,27 +136,31 @@ def _stream_graph(graph, input_data: Any, config: dict[str, Any]):
 
 
 @app.get("/threads")
-def list_threads(request: Request, user_id: str | None = None):
+def list_threads(request: Request, principal: dict = Depends(current_principal)):
     threads = list(request.app.state.threads.values())
-    if user_id is not None:
-        threads = [thread for thread in threads if thread["user_id"] == user_id]
+    threads = [thread for thread in threads if thread["user_id"] == principal["sub"] or principal["role"] == "admin"]
     return {"threads": threads}
 
 
 @app.post("/threads", status_code=201)
-def create_thread(payload: ThreadRequest, request: Request):
+def create_thread(payload: ThreadRequest, request: Request, principal: dict = Depends(current_principal)):
+    payload.user_id = principal["sub"]
     thread_id = _thread_id(payload)
     _register_thread(request, thread_id, payload.user_id, payload.conversation_id)
     return request.app.state.threads[thread_id]
 
 
 @app.post("/chat")
-def chat(payload: ChatRequest, request: Request):
+def chat(payload: ChatRequest, request: Request, principal: dict = Depends(current_principal)):
+    payload.user_id = principal["sub"]
     thread_id = _thread_id(payload)
     _register_thread(request, thread_id, payload.user_id, payload.conversation_id)
     config = {
         "recursion_limit": 12,
-        "configurable": {"thread_id": thread_id},
+        "configurable": {
+            "thread_id": thread_id,
+            "allowed_tools": principal["tool_permissions"],
+        },
     }
     stream = _stream_graph(
         request.app.state.graph,
@@ -156,11 +171,17 @@ def chat(payload: ChatRequest, request: Request):
 
 
 @app.post("/approve")
-def approve(payload: ApproveRequest, request: Request):
+def approve(payload: ApproveRequest, request: Request, principal: dict = Depends(current_principal)):
+    payload.user_id = principal["sub"]
     thread_id = payload.thread_id or _thread_id(payload)
+    if thread_id != conversation_thread_id(principal["sub"], payload.conversation_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Thread does not belong to authenticated user")
     config = {
         "recursion_limit": 12,
-        "configurable": {"thread_id": thread_id},
+        "configurable": {
+            "thread_id": thread_id,
+            "allowed_tools": principal["tool_permissions"],
+        },
     }
     stream = _stream_graph(
         request.app.state.graph,
@@ -168,6 +189,12 @@ def approve(payload: ApproveRequest, request: Request):
         config,
     )
     return StreamingResponse(stream, media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/auth/token", response_model=TokenResponse)
+def login(payload: LoginRequest):
+    claims = authenticate(payload.username, payload.password)
+    return TokenResponse(access_token=create_access_token(claims))
 
 
 if __name__ == "__main__":

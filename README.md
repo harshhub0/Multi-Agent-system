@@ -101,6 +101,25 @@ POST /approve
 
 Keep `.env` private; it is ignored by Git. The restricted Python child process does not inherit the API key.
 
+## API authentication and authorization
+
+The REST API uses JWT bearer authentication. Configure a secret and users in `.env`:
+
+```dotenv
+ASTAPI_AUTH_ENABLED=true
+ASTAPI_JWT_SECRET=replace-with-a-long-random-secret
+ASTAPI_JWT_EXPIRE_MINUTES=60
+ASTAPI_USERS_JSON={"alice":{"password":"change-me","role":"user","permissions":["calculator","sql_query"]}}
+```
+
+Login to receive a token:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/auth/token -ContentType "application/json" -Body '{"username":"alice","password":"change-me"}'
+```
+
+Send `Authorization: Bearer <token>` on `/threads`, `/chat`, and `/approve`. Threads are scoped to the JWT subject, and permitted tools are included in the JWT and used to bind the graph's specialist tools. Supported tool permissions are `sql_query`, `web_search`, `calculator`, and `run_python`. Set `ASTAPI_AUTH_ENABLED=false` only for controlled local/test environments.
+
 ## Docker Python sandbox
 
 Python tool calls use an isolated Docker container by default. The sandbox has no network, a read-only root filesystem, a small writable `/tmp` tmpfs, dropped Linux capabilities, no-new-privileges, a PID limit, and CPU/RAM limits.
