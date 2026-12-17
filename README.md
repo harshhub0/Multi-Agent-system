@@ -64,7 +64,68 @@ Example:
 python -m agent_system --user-id user-123 --conversation-id conversation-abc
 ```
 
+## REST API
+
+Start the SSE API server:
+
+```powershell
+python -m agent_system --api
+# or
+python -m agent_system.api
+```
+
+The API listens on `http://localhost:8000`. Create/list threads with `POST /threads` and `GET /threads`, send chat requests to `POST /chat`, and resume approval interrupts with `POST /approve`. `/chat` and `/approve` return `text/event-stream` responses.
+
+Example:
+
+```json
+POST /chat
+{
+  "user_id": "user-123",
+  "conversation_id": "conversation-abc",
+  "message": "What is 19 * 23?"
+}
+```
+
+For Python approval:
+
+```json
+POST /approve
+{
+  "user_id": "user-123",
+  "conversation_id": "conversation-abc",
+  "thread_id": "JSON thread id returned by /threads",
+  "approved": true
+}
+```
+
 Keep `.env` private; it is ignored by Git. The restricted Python child process does not inherit the API key.
+
+## Docker Python sandbox
+
+Python tool calls use an isolated Docker container by default. The sandbox has no network, a read-only root filesystem, a small writable `/tmp` tmpfs, dropped Linux capabilities, no-new-privileges, a PID limit, and CPU/RAM limits.
+
+Build requirements:
+
+- Docker Desktop or Docker Engine running.
+- Docker CLI available on `PATH`.
+
+The image is built automatically from `Dockerfile.python-sandbox` when `PYTHON_SANDBOX_IMAGE` is not available locally. Configure limits with environment variables:
+
+```dotenv
+PYTHON_SANDBOX_BACKEND=docker
+PYTHON_SANDBOX_IMAGE=agent-system-python-sandbox:local
+PYTHON_SANDBOX_CPUS=0.5
+PYTHON_SANDBOX_MEMORY=128m
+```
+
+To build manually:
+
+```powershell
+docker build -f Dockerfile.python-sandbox -t agent-system-python-sandbox:local .
+```
+
+Docker is intentionally required in production; if Docker is unavailable, Python execution fails closed instead of falling back to host execution. `PYTHON_SANDBOX_BACKEND=local` exists only for controlled offline/test environments and should not be used for an exposed deployment.
 
 ## Evals
 

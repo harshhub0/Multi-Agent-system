@@ -1,4 +1,7 @@
-"""Regression tests for the child-process Python execution limits."""
+"""Regression tests for the Python execution limits."""
+import subprocess
+
+from agent_system import tools
 from agent_system.tools import CODE_OUTPUT_LIMIT, CODE_TIMEOUT_SECONDS, run_python
 
 def test_infinite_loop_is_terminated():
@@ -26,3 +29,34 @@ def test_large_output_is_capped():
 def test_extreme_string_repetition_is_rejected_before_execution():
     result = run_python.invoke({"code":"print('x' * 999999999999)"})
     assert result.startswith("Execution error: String repetition exceeds output limit")
+
+
+def test_docker_sandbox_applies_isolation_limits(monkeypatch):
+    captured = {}
+
+    class FakeProcess:
+        returncode = 0
+
+        def communicate(self, source, timeout):
+            captured["source"] = source
+            captured["timeout"] = timeout
+            return b"docker output", None
+
+    def fake_popen(command, **kwargs):
+        captured["command"] = command
+        return FakeProcess()
+
+    monkeypatch.setattr(tools, "_ensure_docker_image", lambda: None)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    result = tools._run_in_docker("print('ok')")
+
+    assert result == "docker output"
+    command = captured["command"]
+    assert "--network" in command and "none" in command
+    assert "--read-only" in command
+    assert "--pids-limit" in command
+    assert "--memory" in command
+    assert "--cpus" in command
+    assert "--security-opt" in command
+    assert "--cap-drop" in command

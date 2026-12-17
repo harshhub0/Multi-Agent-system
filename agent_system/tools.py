@@ -8,6 +8,7 @@ import subprocess
 import sqlite3
 import sys
 from pathlib import Path
+import uuid
 
 from langchain_core.tools import tool
 
@@ -45,6 +46,10 @@ def sql_query(query: str) -> str:
 CODE_TIMEOUT_SECONDS = 5
 CODE_OUTPUT_LIMIT = 16_384
 CODE_INPUT_LIMIT = 8_192
+DOCKER_SANDBOX_IMAGE = os.getenv("PYTHON_SANDBOX_IMAGE", "agent-system-python-sandbox:local")
+DOCKER_SANDBOX_CPU_LIMIT = os.getenv("PYTHON_SANDBOX_CPUS", "0.5")
+DOCKER_SANDBOX_MEMORY_LIMIT = os.getenv("PYTHON_SANDBOX_MEMORY", "128m")
+PYTHON_SANDBOX_BACKEND = os.getenv("PYTHON_SANDBOX_BACKEND", "docker").lower()
 _SAFE_CALLS = {"print", "range", "enumerate", "len", "sum", "min", "max", "abs", "round", "sorted", "all", "any", "int", "float", "str", "bool", "list", "tuple", "dict", "set", "zip", "reversed"}
 _ALLOWED_NODES = (ast.Module, ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.If, ast.While, ast.For, ast.Break, ast.Continue, ast.Pass, ast.Name, ast.Constant, ast.Call, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.IfExp, ast.List, ast.Tuple, ast.Set, ast.Dict, ast.Subscript, ast.Slice, ast.Load, ast.Store, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.USub, ast.UAdd, ast.Not, ast.And, ast.Or, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn)
 
@@ -107,22 +112,93 @@ except BaseException as error:
 '''
 
 
+def _docker_client_env() -> dict[str, str]:
+    allowed = ("SYSTEMROOT", "WINDIR", "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")
+    return {key: os.environ[key] for key in allowed if key in os.environ}
+
+
+def _ensure_docker_image() -> str | None:
+    env = _docker_client_env()
+    try:
+        subprocess.run(["docker", "version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=10, check=True)
+        inspect = subprocess.run(["docker", "image", "inspect", DOCKER_SANDBOX_IMAGE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=10)
+        if inspect.returncode == 0:
+            return None
+        dockerfile = Path(__file__).resolve().parent.parent / "Dockerfile.python-sandbox"
+        if not dockerfile.exists():
+            return f"Sandbox Dockerfile not found: {dockerfile}"
+        build = subprocess.run(["docker", "build", "-f", str(dockerfile), "-t", DOCKER_SANDBOX_IMAGE, str(dockerfile.parent)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=300)
+        if build.returncode != 0:
+            return "Failed to build Python sandbox image: " + build.stdout.decode("utf-8", errors="replace").strip()
+        return None
+    except FileNotFoundError:
+        return "Docker is not available. Install/start Docker Desktop and retry."
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"Docker sandbox unavailable: {exc}"
+
+
+def _run_in_docker(source: str) -> str:
+    setup_error = _ensure_docker_image()
+    if setup_error:
+        return f"Execution error: {setup_error}"
+
+    container_name = f"astapi-python-{uuid.uuid4().hex}"
+    command = [
+        "docker", "run", "--rm", "--name", container_name,
+        "--network", "none",
+        "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777",
+        "--pids-limit", "64",
+        "--memory", DOCKER_SANDBOX_MEMORY_LIMIT,
+        "--cpus", DOCKER_SANDBOX_CPU_LIMIT,
+        "--security-opt", "no-new-privileges",
+        "--cap-drop", "ALL",
+        "--user", "65532:65532",
+        DOCKER_SANDBOX_IMAGE,
+        "python", "-I", "-S", "-c", _CHILD_RUNNER, str(CODE_OUTPUT_LIMIT),
+    ]
+    env = _docker_client_env()
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    try:
+        output, _ = process.communicate(source.encode("utf-8"), timeout=CODE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        subprocess.run(["docker", "kill", container_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=10)
+        process.communicate()
+        return f"Execution timed out after {CODE_TIMEOUT_SECONDS} seconds"
+    if process.returncode != 0:
+        text = output.decode("utf-8", errors="replace").strip()
+        if text:
+            return text
+        return f"Execution error: Docker sandbox exited with status {process.returncode}"
+    return output.decode("utf-8", errors="replace")
+
+
+def _run_in_local_child(source: str) -> str:
+    child_env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP") if k in os.environ}
+    process = subprocess.Popen([sys.executable, "-I", "-S", "-c", _CHILD_RUNNER, str(CODE_OUTPUT_LIMIT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=child_env)
+    try:
+        output, _ = process.communicate(source.encode("utf-8"), timeout=CODE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        return f"Execution timed out after {CODE_TIMEOUT_SECONDS} seconds"
+    return output.decode("utf-8", errors="replace")
+
+
 @tool
 def run_python(code: str) -> str:
-    """Run restricted Python code in a child process with a 5-second timeout and bounded output."""
+    """Run restricted Python code in an isolated Docker sandbox by default."""
     try:
         tree = _validate_code(code)
         safe_code = compile(tree, "<sandbox>", "exec")
-        # Send validated code only; no API key or parent environment is inherited.
-        child_env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP") if k in os.environ}
-        process = subprocess.Popen([sys.executable, "-I", "-S", "-c", _CHILD_RUNNER, str(CODE_OUTPUT_LIMIT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=child_env)
-        try:
-            output, _ = process.communicate(ast.unparse(tree).encode("utf-8"), timeout=CODE_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate()
-            return f"Execution timed out after {CODE_TIMEOUT_SECONDS} seconds"
-        return output.decode("utf-8", errors="replace")
+        del safe_code
+        source = ast.unparse(tree)
+        if PYTHON_SANDBOX_BACKEND == "local":
+            return _run_in_local_child(source)
+        if PYTHON_SANDBOX_BACKEND == "docker":
+            return _run_in_docker(source)
+        return f"Execution error: Unsupported PYTHON_SANDBOX_BACKEND={PYTHON_SANDBOX_BACKEND}"
     except (ValueError, SyntaxError, UnicodeError, OSError) as e:
         return f"Execution error: {e}"
 
