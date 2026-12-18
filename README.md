@@ -200,6 +200,28 @@ ghcr.io/<owner>/<repository>:sha-<commit>
 
 The repository owner must allow GitHub Actions to create packages and may need to grant package write access in the repository/package settings. Runtime secrets and infrastructure-specific deployment credentials are intentionally not embedded in the workflow.
 
+## Docker Compose deployment
+
+Create a local `.env` from `.env.example`, set a real `OPENAI_API_KEY`, PostgreSQL password, and JWT configuration, then start all services:
+
+```powershell
+docker compose up --build
+```
+
+The stack starts PostgreSQL, Redis, the REST API on port 8000, and the RQ background worker. Persisted database and Redis data are kept in Docker volumes.
+
+Stop the stack without deleting data:
+
+```powershell
+docker compose down
+```
+
+For a clean local data reset:
+
+```powershell
+docker compose down -v
+```
+
 Python tool calls use an isolated Docker container by default. The sandbox has no network, a read-only root filesystem, a small writable `/tmp` tmpfs, dropped Linux capabilities, no-new-privileges, a PID limit, and CPU/RAM limits.
 
 Build requirements:

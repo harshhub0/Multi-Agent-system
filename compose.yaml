@@ -1,0 +1,71 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: multi_agent
+      POSTGRES_USER: multi_agent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U multi_agent -d multi_agent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${ASTAPI_PORT:-8000}:8000"
+    environment:
+      POSTGRES_URI: postgresql://multi_agent:${POSTGRES_PASSWORD:-change-me}@postgres:5432/multi_agent
+      ASTAPI_REDIS_URL: redis://redis:6379/0
+      ASTAPI_REDIS_ENABLED: "true"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_FALLBACK_MODEL: ${OPENAI_FALLBACK_MODEL:-}
+      ASTAPI_AUTH_ENABLED: ${ASTAPI_AUTH_ENABLED:-false}
+      ASTAPI_JWT_SECRET: ${ASTAPI_JWT_SECRET:-replace-with-a-long-random-secret}
+      ASTAPI_USERS_JSON: ${ASTAPI_USERS_JSON:-}
+      ASTAPI_CACHE_TTL_SECONDS: ${ASTAPI_CACHE_TTL_SECONDS:-300}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["rq", "worker", "astapi-jobs"]
+    environment:
+      POSTGRES_URI: postgresql://multi_agent:${POSTGRES_PASSWORD:-change-me}@postgres:5432/multi_agent
+      ASTAPI_REDIS_URL: redis://redis:6379/0
+      ASTAPI_REDIS_ENABLED: "true"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_FALLBACK_MODEL: ${OPENAI_FALLBACK_MODEL:-}
+      ASTAPI_AUTH_ENABLED: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:
