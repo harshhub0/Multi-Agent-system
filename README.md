@@ -189,6 +189,17 @@ SSE chat responses include a `metrics` event with request latency and token usag
 
 ## Docker Python sandbox
 
+## CI/CD
+
+GitHub Actions runs the Python test suite for pull requests and pushes to `main`. On a successful push to `main`, the API container is built and published to GitHub Container Registry (GHCR):
+
+```text
+ghcr.io/<owner>/<repository>:latest
+ghcr.io/<owner>/<repository>:sha-<commit>
+```
+
+The repository owner must allow GitHub Actions to create packages and may need to grant package write access in the repository/package settings. Runtime secrets and infrastructure-specific deployment credentials are intentionally not embedded in the workflow.
+
 Python tool calls use an isolated Docker container by default. The sandbox has no network, a read-only root filesystem, a small writable `/tmp` tmpfs, dropped Linux capabilities, no-new-privileges, a PID limit, and CPU/RAM limits.
 
 Build requirements:
